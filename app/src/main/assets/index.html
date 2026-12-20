@@ -1,0 +1,779 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MusicSync 局域网音乐对账同步</title>
+  <style>
+    :root {
+      --bg: #f5f7fa;
+      --card: #ffffff;
+      --border: #dcdfe6;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --primary: #1d4ed8;
+      --danger: #dc2626;
+      --warn: #d97706;
+      --ok: #059669;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1120px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 8px 0; font-size: 20px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .banner-error {
+      background: #fef2f2;
+      border: 2px solid var(--danger);
+      color: #991b1b;
+      padding: 14px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      font-weight: 600;
+      display: none;
+    }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    input[type="text"] {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 15px;
+      width: 160px;
+    }
+    button {
+      padding: 8px 14px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #fff;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    button.danger {
+      background: var(--danger);
+      color: #fff;
+      border-color: var(--danger);
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .b-added { background: #dbeafe; color: #1e40af; }
+    .b-conflict { background: #fef3c7; color: #92400e; }
+    .b-extra { background: #fee2e2; color: #991b1b; }
+    .b-same { background: #e5e7eb; color: #374151; }
+    .b-done { background: #d1fae5; color: #065f46; }
+    .b-fail { background: #fee2e2; color: #991b1b; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 13px;
+    }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 6px;
+      text-align: left;
+      vertical-align: middle;
+    }
+    th { background: #f9fafb; position: sticky; top: 0; }
+    .table-wrap { max-height: 460px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+    .progress-bar-bg {
+      width: 100%;
+      height: 10px;
+      background: #e5e7eb;
+      border-radius: 5px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .progress-bar-fg {
+      height: 100%;
+      width: 0%;
+      background: var(--primary);
+      transition: width 0.15s;
+    }
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 999;
+    }
+    .modal {
+      background: #fff;
+      border-radius: 8px;
+      max-width: 560px;
+      width: 92%;
+      padding: 18px;
+      max-height: 80vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .modal-list {
+      overflow: auto;
+      max-height: 280px;
+      background: #f9fafb;
+      border: 1px solid var(--border);
+      padding: 8px;
+      margin: 10px 0;
+      font-family: monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div id="compatBanner" class="banner-error">
+    请用 Chrome 或 Edge 桌面版打开（当前环境不支持 window.showDirectoryPicker，或未处于 HTTPS 安全上下文）。
+  </div>
+
+  <div class="card">
+    <h1>MusicSync 局域网音乐对账同步</h1>
+    <div class="muted">以手机音乐目录为源，对比电脑本地目录差异并逐项确认执行（单文件流式传输，不保留电脑端 mtime）。</div>
+  </div>
+
+  <!-- 1. 配对解锁 -->
+  <div class="card" id="unlockCard">
+    <div class="row">
+      <label for="codeInput"><strong>1. 输入手机端 6 位配对码：</strong></label>
+      <input id="codeInput" type="text" maxlength="6" placeholder="例如 123456" />
+      <button id="btnUnlock" class="primary">连接解锁</button>
+      <span id="unlockStatus" class="muted"></span>
+    </div>
+  </div>
+
+  <!-- 2. 选择电脑目录与扫描 -->
+  <div class="card hidden" id="scanCard">
+    <div class="row">
+      <button id="btnPickDir" class="primary">2. 选择电脑音乐文件夹并比对</button>
+      <span id="pcDirName" class="muted">尚未选择电脑目录</span>
+      <button id="btnRescan" disabled>重新扫描比对</button>
+      <button id="btnExactCheck" disabled>精确校验（1MiB 头尾指纹）</button>
+      <label class="muted" style="margin-left:auto;">
+        <input type="checkbox" id="chkShowSame" /> 显示“相同”文件
+      </label>
+    </div>
+    <div id="summaryBar" class="muted" style="margin-top:8px;"></div>
+  </div>
+
+  <!-- 3. 差异清单与操作 -->
+  <div class="card hidden" id="diffCard">
+    <div class="row" style="margin-bottom:8px;">
+      <strong>3. 差异清单</strong>
+      <button id="btnAllAddedCopy">新增全选复制</button>
+      <button id="btnConflictPhone">冲突全用手机覆盖</button>
+      <button id="btnConflictSkip">冲突全部跳过</button>
+      <button id="btnExtraKeep">多余全部保留</button>
+      <button id="btnExtraDelete" class="danger">多余全部删除</button>
+      <button id="btnExecute" class="primary" style="margin-left:auto;">开始执行所选操作</button>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:86px;">状态</th>
+            <th>相对路径</th>
+            <th style="width:110px;">手机大小</th>
+            <th style="width:110px;">电脑大小</th>
+            <th style="width:165px;">处理方式</th>
+            <th style="width:140px;">执行结果</th>
+          </tr>
+        </thead>
+        <tbody id="diffTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 4. 执行进度与失败列表 -->
+  <div class="card hidden" id="progressCard">
+    <div class="row">
+      <strong>4. 同步进度：</strong>
+      <span id="progressText">准备中...</span>
+    </div>
+    <div class="progress-bar-bg"><div id="progressBar" class="progress-bar-fg"></div></div>
+    <div id="currentFileText" class="muted"></div>
+    <div id="failedSection" class="hidden" style="margin-top:12px;">
+      <strong style="color:var(--danger);">失败项目（可单独重试）：</strong>
+      <ul id="failedList" style="margin:6px 0 0 18px; padding:0;"></ul>
+    </div>
+  </div>
+</div>
+
+<!-- 删除二次确认弹窗 -->
+<div id="confirmModal" class="modal-mask">
+  <div class="modal">
+    <h3 style="margin:0 0 6px 0; color:var(--danger);">危险操作二次确认</h3>
+    <div id="confirmDesc" class="muted"></div>
+    <div id="confirmFiles" class="modal-list"></div>
+    <div class="row" style="justify-content:flex-end;">
+      <button id="btnCancelConfirm">取消</button>
+      <button id="btnDoConfirm" class="danger">确认执行</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // 开页自检：必须支持 showDirectoryPicker 且处于安全上下文
+  const compatOk = typeof window.showDirectoryPicker === 'function';
+  if (!compatOk) {
+    document.getElementById('compatBanner').style.display = 'block';
+  }
+
+  let token = '';
+  let allowReverseSync = false;
+  let rootDirHandle = null;
+  let phoneFiles = [];
+  let pcMap = new Map();
+  let diffItems = [];
+  let isExecuting = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtBytes(n) {
+    if (n == null) return '-';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign({}, options.headers || {}, { 'X-Token': token });
+    return fetch(url, Object.assign({}, options, { headers }));
+  }
+
+  // 1. 配对解锁
+  $('btnUnlock').addEventListener('click', async () => {
+    const code = $('codeInput').value.trim();
+    if (!code) {
+      $('unlockStatus').textContent = '请输入 6 位配对码';
+      return;
+    }
+    $('unlockStatus').textContent = '正在验证...';
+    try {
+      const r = await fetch('/api/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        $('unlockStatus').textContent = data.error || '配对失败';
+        return;
+      }
+      token = data.token;
+      allowReverseSync = !!data.allowReverseSync;
+      $('unlockStatus').textContent = '已连接（反向写手机: ' + (allowReverseSync ? '开启' : '关闭') + '）';
+      $('scanCard').classList.remove('hidden');
+    } catch (e) {
+      $('unlockStatus').textContent = '请求失败: ' + e.message;
+    }
+  });
+
+  // 2. 选择电脑目录（必须在点击事件中直接调用 showDirectoryPicker）
+  $('btnPickDir').addEventListener('click', async () => {
+    if (typeof window.showDirectoryPicker !== 'function') {
+      alert('请用 Chrome 或 Edge 桌面版打开');
+      return;
+    }
+    try {
+      rootDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      $('pcDirName').textContent = '已选目录: ' + rootDirHandle.name;
+      $('btnRescan').disabled = false;
+      await scanAndCompare();
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        alert('选择目录失败: ' + e.message);
+      }
+    }
+  });
+
+  $('btnRescan').addEventListener('click', scanAndCompare);
+  $('chkShowSame').addEventListener('change', renderTable);
+
+  async function scanPcDir(dirHandle, prefix, outMap) {
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (name.startsWith('.')) continue;
+      const rel = prefix ? (prefix + '/' + name) : name;
+      if (handle.kind === 'directory') {
+        await scanPcDir(handle, rel, outMap);
+      } else if (handle.kind === 'file') {
+        const f = await handle.getFile();
+        outMap.set(rel, {
+          relPath: rel,
+          name,
+          size: f.size,
+          mtime: f.lastModified,
+          fileHandle: handle,
+          parentHandle: dirHandle
+        });
+      }
+    }
+  }
+
+  async function scanAndCompare() {
+    if (!rootDirHandle || !token) return;
+    $('summaryBar').textContent = '正在扫描手机与电脑目录...';
+    $('btnExactCheck').disabled = true;
+    try {
+      const listResp = await apiFetch('/api/list');
+      const listData = await listResp.json();
+      if (!listResp.ok) {
+        $('summaryBar').textContent = '手机目录扫描失败: ' + (listData.error || listResp.status);
+        return;
+      }
+      phoneFiles = listData;
+
+      pcMap = new Map();
+      await scanPcDir(rootDirHandle, '', pcMap);
+
+      const phoneMap = new Map();
+      for (const pf of phoneFiles) phoneMap.set(pf.relPath, pf);
+
+      diffItems = [];
+      for (const pf of phoneFiles) {
+        const pc = pcMap.get(pf.relPath);
+        if (!pc) {
+          diffItems.push({
+            relPath: pf.relPath,
+            kind: 'added',
+            phoneSize: pf.size,
+            pcSize: null,
+            action: 'copy_to_pc',
+            status: 'pending',
+            error: ''
+          });
+        } else if (pf.size !== pc.size) {
+          diffItems.push({
+            relPath: pf.relPath,
+            kind: 'conflict',
+            phoneSize: pf.size,
+            pcSize: pc.size,
+            pcFileHandle: pc.fileHandle,
+            pcParentHandle: pc.parentHandle,
+            name: pc.name,
+            action: 'copy_to_pc',
+            status: 'pending',
+            error: ''
+          });
+        } else {
+          diffItems.push({
+            relPath: pf.relPath,
+            kind: 'same',
+            phoneSize: pf.size,
+            pcSize: pc.size,
+            pcFileHandle: pc.fileHandle,
+            pcParentHandle: pc.parentHandle,
+            name: pc.name,
+            action: 'skip',
+            status: 'pending',
+            error: ''
+          });
+        }
+      }
+
+      for (const [rel, pc] of pcMap.entries()) {
+        if (!phoneMap.has(rel)) {
+          diffItems.push({
+            relPath: rel,
+            kind: 'extra',
+            phoneSize: null,
+            pcSize: pc.size,
+            pcFileHandle: pc.fileHandle,
+            pcParentHandle: pc.parentHandle,
+            name: pc.name,
+            action: 'keep',
+            status: 'pending',
+            error: ''
+          });
+        }
+      }
+
+      $('diffCard').classList.remove('hidden');
+      $('btnExactCheck').disabled = !diffItems.some(i => i.kind === 'same');
+      updateSummary();
+      renderTable();
+    } catch (e) {
+      $('summaryBar').textContent = '扫描异常: ' + e.message;
+    }
+  }
+
+  function updateSummary() {
+    const counts = { added: 0, conflict: 0, extra: 0, same: 0 };
+    for (const it of diffItems) counts[it.kind]++;
+    $('summaryBar').textContent =
+      `手机共 ${phoneFiles.length} 个音频 | 电脑共 ${pcMap.size} 个文件 | ` +
+      `新增: ${counts.added}，冲突: ${counts.conflict}，电脑多余: ${counts.extra}，相同: ${counts.same}`;
+  }
+
+  // 精确模式：对大小相同的文件做前 1MiB + 后 1MiB SHA-256 指纹比对
+  $('btnExactCheck').addEventListener('click', async () => {
+    const sameItems = diffItems.filter(i => i.kind === 'same');
+    if (sameItems.length === 0) return;
+    $('btnExactCheck').disabled = true;
+    $('summaryBar').textContent = `正在对 ${sameItems.length} 个大小相同文件进行指纹校验...`;
+    try {
+      const resp = await apiFetch('/api/fingerprint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rels: sameItems.map(i => i.relPath) })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        alert('获取手机指纹失败: ' + (data.error || resp.status));
+        return;
+      }
+      const serverFps = data.fingerprints || {};
+      let mismatchCount = 0;
+      for (const item of sameItems) {
+        const file = await item.pcFileHandle.getFile();
+        const pcFp = await computeBrowserFingerprint(file);
+        const phoneFp = serverFps[item.relPath];
+        if (phoneFp && pcFp !== phoneFp) {
+          item.kind = 'conflict';
+          item.action = 'copy_to_pc';
+          mismatchCount++;
+        }
+      }
+      updateSummary();
+      renderTable();
+      $('summaryBar').textContent += `（精确校验完成，发现 ${mismatchCount} 个内容不一致已转为冲突）`;
+    } catch (e) {
+      alert('精确校验异常: ' + e.message);
+    } finally {
+      $('btnExactCheck').disabled = !diffItems.some(i => i.kind === 'same');
+    }
+  });
+
+  async function computeBrowserFingerprint(file) {
+    const CHUNK = 1024 * 1024;
+    const size = file.size;
+    const headBuf = await file.slice(0, Math.min(size, CHUNK)).arrayBuffer();
+    const headHash = await sha256Hex(headBuf);
+    let tailHash = headHash;
+    if (size > CHUNK) {
+      const tailBuf = await file.slice(size - CHUNK, size).arrayBuffer();
+      tailHash = await sha256Hex(tailBuf);
+    }
+    return `${size}-${headHash}-${tailHash}`;
+  }
+
+  async function sha256Hex(buf) {
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function renderTable() {
+    const showSame = $('chkShowSame').checked;
+    const tbody = $('diffTbody');
+    tbody.innerHTML = '';
+
+    for (let idx = 0; idx < diffItems.length; idx++) {
+      const item = diffItems[idx];
+      if (item.kind === 'same' && !showSame) continue;
+
+      const tr = document.createElement('tr');
+      const kindMap = {
+        added: ['新增', 'b-added'],
+        conflict: ['冲突', 'b-conflict'],
+        extra: ['电脑多余', 'b-extra'],
+        same: ['相同', 'b-same']
+      };
+      const [label, cls] = kindMap[item.kind];
+
+      const tdKind = document.createElement('td');
+      tdKind.innerHTML = `<span class="badge ${cls}">${label}</span>`;
+
+      const tdPath = document.createElement('td');
+      tdPath.textContent = item.relPath;
+      tdPath.style.wordBreak = 'break-all';
+
+      const tdPhone = document.createElement('td');
+      tdPhone.textContent = fmtBytes(item.phoneSize);
+
+      const tdPc = document.createElement('td');
+      tdPc.textContent = fmtBytes(item.pcSize);
+
+      const tdAction = document.createElement('td');
+      const sel = document.createElement('select');
+      sel.disabled = isExecuting;
+      const options = getOptionsForKind(item.kind);
+      for (const opt of options) {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        if (item.action === opt.value) o.selected = true;
+        sel.appendChild(o);
+      }
+      sel.addEventListener('change', () => { item.action = sel.value; });
+      tdAction.appendChild(sel);
+
+      const tdResult = document.createElement('td');
+      if (item.status === 'done') {
+        tdResult.innerHTML = '<span class="badge b-done">已完成</span>';
+      } else if (item.status === 'failed') {
+        tdResult.innerHTML = `<span class="badge b-fail" title="${escapeHtml(item.error)}">失败: ${escapeHtml(item.error)}</span>`;
+      } else if (item.status === 'running') {
+        tdResult.textContent = '执行中...';
+      } else {
+        tdResult.innerHTML = '<span class="muted">待执行</span>';
+      }
+
+      tr.append(tdKind, tdPath, tdPhone, tdPc, tdAction, tdResult);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function getOptionsForKind(kind) {
+    if (kind === 'added') {
+      return [
+        { value: 'copy_to_pc', label: '复制到电脑' },
+        { value: 'skip', label: '跳过' }
+      ];
+    }
+    if (kind === 'conflict') {
+      const opts = [
+        { value: 'copy_to_pc', label: '手机覆盖电脑' },
+        { value: 'skip', label: '跳过' }
+      ];
+      if (allowReverseSync) {
+        opts.push({ value: 'upload_to_phone', label: '电脑覆盖手机' });
+      }
+      return opts;
+    }
+    if (kind === 'extra') {
+      return [
+        { value: 'keep', label: '保留' },
+        { value: 'delete_pc', label: '删除电脑文件' }
+      ];
+    }
+    return [{ value: 'skip', label: '跳过' }];
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  // 批量快捷选择
+  $('btnAllAddedCopy').onclick = () => {
+    diffItems.filter(i => i.kind === 'added').forEach(i => i.action = 'copy_to_pc');
+    renderTable();
+  };
+  $('btnConflictPhone').onclick = () => {
+    diffItems.filter(i => i.kind === 'conflict').forEach(i => i.action = 'copy_to_pc');
+    renderTable();
+  };
+  $('btnConflictSkip').onclick = () => {
+    diffItems.filter(i => i.kind === 'conflict').forEach(i => i.action = 'skip');
+    renderTable();
+  };
+  $('btnExtraKeep').onclick = () => {
+    diffItems.filter(i => i.kind === 'extra').forEach(i => i.action = 'keep');
+    renderTable();
+  };
+  $('btnExtraDelete').onclick = () => {
+    diffItems.filter(i => i.kind === 'extra').forEach(i => i.action = 'delete_pc');
+    renderTable();
+  };
+
+  // 执行前检查与删除二次确认
+  $('btnExecute').addEventListener('click', () => {
+    if (isExecuting) return;
+    const tasks = diffItems.filter(i => i.action === 'copy_to_pc' || i.action === 'delete_pc' || i.action === 'upload_to_phone');
+    if (tasks.length === 0) {
+      alert('没有需要执行的操作');
+      return;
+    }
+    const deletes = tasks.filter(i => i.action === 'delete_pc');
+    if (deletes.length > 0) {
+      $('confirmDesc').textContent = `即将从电脑目录永久删除以下 ${deletes.length} 个文件，请仔细核对：`;
+      $('confirmFiles').textContent = deletes.map(d => d.relPath).join('\n');
+      $('confirmModal').style.display = 'flex';
+      $('btnDoConfirm').onclick = () => {
+        $('confirmModal').style.display = 'none';
+        runTasks(tasks);
+      };
+      $('btnCancelConfirm').onclick = () => {
+        $('confirmModal').style.display = 'none';
+      };
+    } else {
+      runTasks(tasks);
+    }
+  });
+
+  async function ensureParentDir(relPath) {
+    const parts = relPath.split('/').filter(Boolean);
+    const fileName = parts.pop();
+    let dir = rootDirHandle;
+    for (const seg of parts) {
+      dir = await dir.getDirectoryHandle(seg, { create: true });
+    }
+    return { dir, fileName };
+  }
+
+  async function executeOneItem(item, onBytes) {
+    if (item.action === 'copy_to_pc') {
+      const { dir, fileName } = await ensureParentDir(item.relPath);
+      const r = await apiFetch('/api/file?rel=' + encodeURIComponent(item.relPath));
+      if (!r.ok) {
+        throw new Error('HTTP ' + r.status);
+      }
+      const fh = await dir.getFileHandle(fileName, { create: true });
+      const w = await fh.createWritable();
+      try {
+        const reader = r.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await w.write(value);
+          if (onBytes) onBytes(value.byteLength);
+        }
+        await w.close();
+      } catch (e) {
+        try { await w.abort(); } catch (_) {}
+        throw e;
+      }
+    } else if (item.action === 'delete_pc') {
+      const parts = item.relPath.split('/').filter(Boolean);
+      const fileName = parts.pop();
+      let dir = rootDirHandle;
+      for (const seg of parts) {
+        dir = await dir.getDirectoryHandle(seg, { create: false });
+      }
+      await dir.removeEntry(fileName);
+    } else if (item.action === 'upload_to_phone') {
+      const file = await item.pcFileHandle.getFile();
+      const resp = await apiFetch('/api/upload?rel=' + encodeURIComponent(item.relPath), {
+        method: 'POST',
+        body: file
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || ('HTTP ' + resp.status));
+      }
+      if (onBytes) onBytes(file.size);
+    }
+  }
+
+  async function runTasks(tasks) {
+    isExecuting = true;
+    $('btnExecute').disabled = true;
+    $('progressCard').classList.remove('hidden');
+    $('failedSection').classList.add('hidden');
+    $('failedList').innerHTML = '';
+
+    const totalCount = tasks.length;
+    const totalBytes = tasks.reduce((acc, it) => {
+      if (it.action === 'copy_to_pc') return acc + (it.phoneSize || 0);
+      if (it.action === 'upload_to_phone') return acc + (it.pcSize || 0);
+      return acc;
+    }, 0);
+
+    let doneCount = 0;
+    let doneBytes = 0;
+    const failedItems = [];
+
+    const updateProgressUI = (curName) => {
+      const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 100;
+      $('progressBar').style.width = pct + '%';
+      $('progressText').textContent = `已完成 ${doneCount} / ${totalCount} 项 | 已传输 ${fmtBytes(doneBytes)} / ${fmtBytes(totalBytes)}`;
+      $('currentFileText').textContent = curName ? `正在处理: ${curName}` : '全部任务已结束';
+    };
+
+    for (const item of tasks) {
+      item.status = 'running';
+      item.error = '';
+      updateProgressUI(item.relPath);
+      renderTable();
+      try {
+        await executeOneItem(item, (delta) => {
+          doneBytes += delta;
+          updateProgressUI(item.relPath);
+        });
+        item.status = 'done';
+      } catch (e) {
+        item.status = 'failed';
+        item.error = e.message || '未知错误';
+        failedItems.push(item);
+      }
+      doneCount++;
+      updateProgressUI(item.relPath);
+      renderTable();
+    }
+
+    updateProgressUI('');
+    if (failedItems.length > 0) {
+      $('failedSection').classList.remove('hidden');
+      for (const fi of failedItems) {
+        addFailedRow(fi);
+      }
+    }
+
+    isExecuting = false;
+    $('btnExecute').disabled = false;
+    renderTable();
+  }
+
+  function addFailedRow(item) {
+    const li = document.createElement('li');
+    li.style.marginBottom = '6px';
+    const span = document.createElement('span');
+    span.textContent = `${item.relPath}（${item.error}） `;
+    const btn = document.createElement('button');
+    btn.textContent = '重试';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      item.status = 'running';
+      renderTable();
+      try {
+        await executeOneItem(item, null);
+        item.status = 'done';
+        item.error = '';
+        li.remove();
+        if ($('failedList').children.length === 0) {
+          $('failedSection').classList.add('hidden');
+        }
+      } catch (e) {
+        item.status = 'failed';
+        item.error = e.message || '重试失败';
+        span.textContent = `${item.relPath}（${item.error}） `;
+        btn.disabled = false;
+      }
+      renderTable();
+    };
+    li.append(span, btn);
+    $('failedList').appendChild(li);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+# Gradle 与构建产物
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 本机环境路径（含个人 SDK 路径，不进版本库）
+local.properties
+
+# Android Studio / IntelliJ 配置
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# 密钥与自签证书（克隆后请按 README 中的 keytool 命令自行生成）
+*.keystore
+*.jks
+*.p12
+app/src/main/assets/keystore.p12
+
+# 安装包产物
+*.apk
+*.aab
+*.idsig
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
