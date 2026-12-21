@@ -32,6 +32,14 @@ object SyncLogStore {
         return lines.joinToString("\n")
     }
 
+    @Synchronized
+    fun clear() {
+        lines.clear()
+        for (listener in listeners) {
+            listener()
+        }
+    }
+
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
     }

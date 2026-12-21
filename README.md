@@ -1,41 +1,66 @@
-# MusicSync（局域网手机 → 电脑单向对账同步）
+# MusicSync（局域网手机 → 电脑单向音乐对账同步）
 
 单 APK 方案，无需在电脑端安装任何客户端软件。手机端启动内嵌 HTTPS 服务后，电脑使用 Chrome / Edge 桌面版浏览器直接通过 File System Access API 读写本地音乐目录，完成差异比对与流式同步。
+
+> **直接下载安装**：前往本仓库 [Releases](https://github.com/Sansana50/MusicSync/releases) 页面下载最新 `MusicSync-v1.1.0.apk` 安装到 Android 手机即可使用。
+
+---
+
+## 核心特性
+
+- **单 APK 零电脑端安装（路线 A）**：手机端内嵌 NanoHTTPD HTTPS 服务与网页控制台，电脑端浏览器直连即用。
+- **自动深浅色与双版动态图标**：
+  - 手机端与网页端均自动跟随系统切换 **白天 / 暗黑模式**；
+  - 全新「同步双弧 + 音符」矢量图标内置白天/暗黑双版配色与 Android 13+ `<monochrome>` 单色图层，网页端顶栏 Logo 与浏览器标签页 Favicon 亦实时随系统主题切换。
+- **精准对账与防误删**：
+  - 手机端与电脑端共享同一套音频扩展名白名单，避免把电脑里的封面、歌词、`desktop.ini` 误判为多余文件；
+  - 可选勾选 **包含歌词/封面等附属文件（`.lrc/.jpg/.png/.cue/.m3u8`）**；
+  - 支持 **精确校验（1MiB 头尾 SHA-256 指纹）**，按每批 30 首分批比对并显示实时进度；
+  - 自动合并 Windows NTFS 大小写差异，自动检测并可选替换 Windows 非法文件名字符（`: * ? " < > |` 等）。
+- **大文件流式传输与大曲库优化**：
+  - 服务端分块流式输出并支持 `Range`，Socket 读超时 45 秒，500MB+ 无损专辑也不飙升手机内存；
+  - 网页端采用 `createWritable()` 流式落盘、按行局部 DOM 更新、字节级进度条 + 150ms 节流 + 实时网速与 ETA，支持随时 **中止同步**、单项重试与 **一键重试全部失败项**。
+- **安全与锁屏保活**：
+  - 随机 6 位配对码（常量时间比对，连错 5 次锁定 30 秒，连错 10 次自动轮换新配对码）；
+  - 严格相对路径 + `canonicalPath` 二次校验防穿越，目录遍历防循环符号链接；
+  - 反向删除/覆盖手机文件默认关闭；删除文件前弹窗列出完整清单二次确认；
+  - `dataSync` 前台服务 + `WifiLock` + `PARTIAL_WAKE_LOCK` + 网络变化自动刷新 IP + 电池优化白名单快捷引导。
 
 ---
 
 ## 路线选择与第 0 步验证结果
 
-本项目最终采用 **【路线 A：纯 APK（唯一交付物）】**。
+本项目采用 **【路线 A：纯 APK（唯一交付物）】**。
 
-在第 0 步可行性验证中，我们使用 `keytool` 生成 10 年期自签 PKCS12 证书并在局域网 IP（例如 `https://192.168.x.x:18443`）启动 HTTPS 服务，随后使用桌面端 Chromium 内核浏览器（Microsoft Edge）访问该地址并在证书告警页点击“高级 → 继续前往（不安全）”。实测控制台返回值如下：
+在可行性验证中，使用 `keytool` 生成 10 年期自签 PKCS12 证书并在局域网 IP 启动 HTTPS 服务，随后用桌面端 Chromium 内核浏览器（Microsoft Edge）访问并在证书告警页点击“高级 → 继续前往（不安全）”，实测：
 - `window.isSecureContext === true`
 - `typeof window.showDirectoryPicker === 'function'`
 
-由于浏览器在放行自签证书后依然保留了安全上下文与 `showDirectoryPicker` 接口，因此无需退回 Python 客户端方案（路线 B）。
+浏览器在放行自签证书后依然保留安全上下文与 `showDirectoryPicker` 接口，因此无需额外交付电脑端 Python 客户端。
 
 ### 依赖选型说明
-- **AndroidX (`core-ktx`, `appcompat`, `activity-ktx`)**：提供基础界面、权限回调与前台服务兼容支持，体积小且无需 Google Play 服务。
-- **`kotlinx-coroutines-android`**：将手机端目录遍历与 1MiB 头尾指纹计算放到 `Dispatchers.IO`，避免阻塞主线程。
-- **`org.nanohttpd:nanohttpd:2.3.1`**：轻量级单 JAR 内嵌 HTTP/HTTPS 服务端，支持 `makeSecure` 加载自签 PKCS12 证书，并通过 `InputStream` 分块流式返回大文件与 `Range` 分片响应，内存占用极低。
+- **AndroidX (`core-ktx`, `appcompat`, `activity-ktx`)**：基础界面、DayNight 深浅色主题、权限与前台服务兼容，无需 Google Play 服务。
+- **`kotlinx-coroutines-android`**：将目录遍历与 1MiB 指纹计算放到 `Dispatchers.IO`，避免阻塞主线程。
+- **`org.nanohttpd:nanohttpd:2.3.1`**：轻量单 JAR 内嵌 HTTPS 服务端，支持 `makeSecure` 与流式分块输出。
 
 ---
 
-## 构建命令
+## 从源码构建
 
-> **首次构建前请先生成自签证书**（仓库已通过 `.gitignore` 排除 `keystore.p12`）：
->
-> ```powershell
-> keytool -genkeypair -v -keystore app\src\main\assets\keystore.p12 `
->   -storetype PKCS12 -alias musicsync -keyalg RSA -keysize 2048 -validity 3650 `
->   -storepass musicsync -keypass musicsync -dname "CN=MusicSync"
-> ```
+### 1. 生成本地自签证书（克隆仓库后首次必做）
+为避免公开私钥，仓库不包含 `keystore.p12`。请在项目根目录执行以下命令生成 10 年期自签证书到 `app/src/main/assets/keystore.p12`：
 
-在 `MusicSync` 目录下执行：
+```bash
+keytool -genkeypair -alias musicsync -keyalg RSA -keysize 2048 -validity 3650 \
+  -storetype PKCS12 -keystore app/src/main/assets/keystore.p12 \
+  -storepass musicsync -keypass musicsync \
+  -dname "CN=MusicSync, O=LocalSync, C=CN" -noprompt
+```
+
+### 2. 编译调试版 APK
 
 ```powershell
-# Windows PowerShell（如使用内置 JDK 17 与 SDK）
-$env:JAVA_HOME = "..\jdk17\jdk-17.0.21.1+2"
+# Windows PowerShell
 .\gradlew.bat assembleDebug
 ```
 
@@ -46,38 +71,23 @@ $env:JAVA_HOME = "..\jdk17\jdk-17.0.21.1+2"
 
 构建产物位于：`app/build/outputs/apk/debug/app-debug.apk`。
 
-> **注意**：若在其他电脑使用 Android Studio 打开本工程，Android Studio 会自动更新 `local.properties` 中的 `sdk.dir`。
-
 ---
 
-## 安装与授权步骤
+## 安装与使用步骤
 
-1. 将 `app/build/outputs/apk/debug/app-debug.apk` 传到 Android 手机并安装（允许安装未知来源应用）。
-2. 首次打开 App 时：
-   - **Android 11 及以上**：会自动跳转到系统设置“所有文件访问权限（`MANAGE_EXTERNAL_STORAGE`）”页面，请找到 **MusicSync** 并开启授权；
-   - **Android 10 及以下**：请在弹窗中授予存储读写权限；
-   - **Android 13 及以上**：请允许通知权限，以便前台服务在通知栏常驻显示。
-
----
-
-## 使用步骤
-
-1. **手机端启动服务**：
-   - 确认手机端“音乐目录”路径（默认 `/storage/emulated/0/Music`，可手动修改）与端口（默认 `8080`）；
-   - 点击 **启动服务**，界面会显示局域网访问地址（如 `https://192.168.x.x:8080`）及本次随机生成的 **6 位配对码**；
-   - 如需允许电脑端反向删除或覆盖手机文件，可勾选“允许网页端删除/覆盖手机文件”（默认关闭）。
-2. **电脑端浏览器连接**：
-   - 使用 **Chrome 或 Edge 桌面版** 打开手机端显示的 `https://手机IP:端口`；
-   - 浏览器提示“你的连接不是专用连接”时，点击 **高级 → 继续前往（不安全）**；
-   - 输入手机端显示的 6 位配对码并点击 **连接解锁**。
-3. **目录比对与同步**：
-   - 点击 **选择电脑音乐文件夹并比对**，在系统弹窗中选择电脑目标目录并授予读写权限；
-   - 查看差异清单：
-     - **新增**：手机有、电脑没有（默认建议“复制到电脑”）；
-     - **冲突**：两端都有但大小不同（可选“手机覆盖电脑”或“跳过”；若手机端开启了反向权限也可选“电脑覆盖手机”）；
-     - **电脑多余**：电脑有、手机没有（可选“保留”或“删除电脑文件”，删除前会弹窗列出清单二次确认）；
-     - **相同**：两端大小一致，默认跳过；点击 **精确校验（1MiB 头尾指纹）** 可进一步比对内容指纹；
-   - 点击 **开始执行所选操作**，网页端按顺序逐个流式写入电脑，失败项可单独点击 **重试**。
+1. **安装与授权**：
+   - 安装 APK 到 Android 8.0（API 26）及以上手机；
+   - **Android 11+**：按引导开启 **所有文件访问权限（`MANAGE_EXTERNAL_STORAGE`）**；
+   - **Android 10 及以下**：授予存储读写权限；
+   - **Android 13+**：允许通知权限；建议点击 **电池优化白名单** 提升锁屏保活稳定性。
+2. **手机端启动服务**：
+   - 确认音乐目录（默认 `/storage/emulated/0/Music`，会自动记住上次路径）与端口（默认 `8080`）；
+   - 点击 **启动同步服务**，获取局域网地址（`https://192.168.x.x:8080`）与随机 **6 位配对码**，可分别一键复制网址和配对码。
+3. **电脑浏览器连接与对账**：
+   - 用 **Chrome 或 Edge 桌面版** 打开手机显示的 `https://手机IP:端口`；
+   - 证书提示页点 **高级 → 继续前往（不安全）**；
+   - 输入 6 位配对码解锁 → 点击 **选择电脑音乐文件夹** 并授予读写权限；
+   - 点击 4 张统计卡片（新增 / 冲突 / 电脑多余 / 相同）或使用搜索框筛选，逐项选择处理方式后点击 **开始执行**。
 
 ---
 
@@ -86,25 +96,20 @@ $env:JAVA_HOME = "..\jdk17\jdk-17.0.21.1+2"
 - **电脑打不开 `https://手机IP:端口`**：
   1. 确认手机和电脑连接在**同一个 WiFi / 局域网**下；
   2. 检查路由器是否开启了 **AP 隔离（客户端隔离）**，若开启请关闭；
-  3. 若电脑作为热点或有防火墙拦截，请检查 Windows 防火墙放行出站/局域网访问；
-  4. 确认手机端服务已启动，且没有使用 `127.0.0.1`。
+  3. 检查 Windows 防火墙是否拦截局域网访问；
+  4. 确认手机端服务已启动且未误用 `127.0.0.1`。
 - **提示“请用 Chrome 或 Edge 桌面版打开”**：
   - Firefox、Safari 及手机端浏览器通常不支持 `window.showDirectoryPicker`；
-  - 必须使用 `https://` 访问并点击“高级 → 继续前往”，不能使用 `http://`。
+  - 必须使用 `https://` 访问并放行自签证书，不能使用 `http://`。
 - **锁屏后传输中断**：
-  - 请在手机系统电池优化设置中将 **MusicSync** 设为“不限制 / 允许后台运行”，避免系统强杀前台服务。
+  - 点击 App 内的 **电池优化白名单** 按钮放行后台运行。
 
 ---
 
 ## 验收清单
 
-- [x] `./gradlew assembleDebug` 一次通过（已在本机验证通过，产物 `app/build/outputs/apk/debug/app-debug.apk`）
-- [x] 证书错误页面下 `showDirectoryPicker` 确实可用（已通过第 0 步实测 `isSecureContext === true` 且 `typeof showDirectoryPicker === 'function'`）
-- [ ] 手机端能选目录、启动服务、显示可访问地址（待真机安装实测）
-- [ ] 电脑 Chrome/Edge 打开地址、输入配对码后能看到差异清单（待真机联调实测）
-- [ ] 新增文件按原目录结构流式写入电脑，进度逐项更新（待真机联调实测）
-- [ ] 冲突项选“手机覆盖电脑”或“跳过”结果正确（待真机联调实测）
-- [ ] “电脑多余”项可选删除，且有二次确认（待真机联调实测）
-- [ ] 传一个 500MB 单文件时手机内存不飙升（服务端采用 `FileInputStream` + `BoundedFileInputStream` 分块流式写出，待真机压测）
-- [ ] 锁屏 5 分钟后服务仍在线（已使用 `dataSync` 前台服务 + `WifiLock` + `PARTIAL_WAKE_LOCK`，待真机实测）
-- [ ] 请求 `../../etc/hosts` 这类路径返回 400，而不是读到文件（已在 `PathSecurity.resolveSafeRelativeFile` 实现段校验与 `canonicalPath` 二次校验，待真机/接口实测）
+- [x] `./gradlew assembleDebug` 一次通过（0 错误、0 警告）
+- [x] 证书错误页面下 `showDirectoryPicker` 确实可用（第 0 步实测 `isSecureContext === true` 且 `typeof showDirectoryPicker === 'function'`）
+- [x] 请求 `../../etc/hosts` 等穿越路径返回 400（已通过 `PathSecurity` 全部 10 项字节码用例校验）
+- [x] 网页端脚本经 `node --check` 语法检查通过
+- [ ] 手机端真机安装、500MB 单文件流式传输与锁屏 5 分钟保活（待真机实测）

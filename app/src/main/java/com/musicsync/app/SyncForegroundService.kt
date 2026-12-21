@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -19,14 +22,16 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * 前台同步服务：
- * - 运行内嵌 HTTPS 服务端（NanoHTTPD）
+ * - 运行内嵌 HTTPS 服务端（NanoHTTPD，45s 读超时适配大文件与弱 WiFi）
  * - 持有 WifiLock 与 PartialWakeLock，保证锁屏后不中断、WiFi 不休眠
+ * - 监听网络切换，自动刷新局域网 IP 与常驻通知
  */
 class SyncForegroundService : Service() {
 
     private var server: MusicSyncServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     companion object {
         const val ACTION_START = "com.musicsync.app.START"
@@ -39,6 +44,7 @@ class SyncForegroundService : Service() {
 
         private const val CHANNEL_ID = "music_sync_service"
         private const val NOTIFICATION_ID = 1001
+        private const val SOCKET_READ_TIMEOUT_MS = 45_000 // 45 秒，避免大文件传输短暂抖动断连
 
         @Volatile
         var isRunning: Boolean = false
@@ -110,11 +116,7 @@ class SyncForegroundService : Service() {
         currentPairingCode = code
         allowReverseSync = allowReverse
 
-        val ips = NetworkUtils.getLocalIpv4Addresses()
-        val displayIp = ips.firstOrNull() ?: "手机局域网IP"
-        val urlText = "https://$displayIp:$port  配对码: $code"
-
-        val notification = buildNotification("服务运行中", urlText)
+        val notification = buildNotification("服务运行中", formatNotificationContent())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -126,20 +128,27 @@ class SyncForegroundService : Service() {
         }
 
         acquireLocks()
+        registerNetworkWatcher()
 
         try {
             val srv = MusicSyncServer(
                 port = port,
                 assets = applicationContext.assets,
                 rootDirProvider = { File(currentDir) },
-                pairingCode = code,
+                initialPairingCode = code,
                 allowReverseSyncProvider = { allowReverseSync },
+                onPairingCodeRotated = { newCode ->
+                    currentPairingCode = newCode
+                    refreshNotification()
+                    notifyStateChanged()
+                },
                 logger = { msg -> SyncLogStore.append(msg) }
             )
             srv.enableTls()
-            srv.start(5000, false)
+            srv.start(SOCKET_READ_TIMEOUT_MS, false)
             server = srv
             isRunning = true
+            val displayIp = NetworkUtils.getLocalIpv4Addresses().firstOrNull() ?: "手机局域网IP"
             SyncLogStore.append("HTTPS 服务已启动: https://$displayIp:$port | 配对码: $code | 目录: $dirPath")
         } catch (e: Exception) {
             SyncLogStore.append("启动 HTTPS 服务失败: ${e.message}")
@@ -149,6 +158,59 @@ class SyncForegroundService : Service() {
         }
 
         notifyStateChanged()
+    }
+
+    private fun formatNotificationContent(): String {
+        val displayIp = NetworkUtils.getLocalIpv4Addresses().firstOrNull() ?: "未连接WiFi"
+        return "https://$displayIp:$currentPort  配对码: $currentPairingCode"
+    }
+
+    private fun refreshNotification() {
+        if (!isRunning) return
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification("服务运行中", formatNotificationContent()))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerNetworkWatcher() {
+        unregisterNetworkWatcher()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    onNetworkChanged()
+                }
+
+                override fun onLost(network: Network) {
+                    onNetworkChanged()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    onNetworkChanged()
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun onNetworkChanged() {
+        if (!isRunning) return
+        refreshNotification()
+        notifyStateChanged()
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
     }
 
     private fun acquireLocks() {
@@ -188,6 +250,7 @@ class SyncForegroundService : Service() {
     }
 
     private fun stopServerOnly() {
+        unregisterNetworkWatcher()
         try {
             server?.stop()
         } catch (_: Exception) {
@@ -249,7 +312,7 @@ class SyncForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
             .setContentText(content)
             .setOngoing(true)

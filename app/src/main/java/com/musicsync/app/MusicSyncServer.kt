@@ -6,12 +6,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -29,8 +32,9 @@ class MusicSyncServer(
     port: Int,
     private val assets: AssetManager,
     private val rootDirProvider: () -> File,
-    private val pairingCode: String,
+    initialPairingCode: String,
     private val allowReverseSyncProvider: () -> Boolean,
+    private val onPairingCodeRotated: (String) -> Unit,
     private val logger: (String) -> Unit
 ) : NanoHTTPD(port) {
 
@@ -38,14 +42,28 @@ class MusicSyncServer(
     private val validTokens = ConcurrentHashMap.newKeySet<String>()
     private val random = SecureRandom()
 
+    // 配对码防爆破状态锁
+    private val authLock = Any()
+    @Volatile
+    private var activePairingCode: String = initialPairingCode
+    private var consecutiveFailures: Int = 0
+    private var lockoutUntilMs: Long = 0L
+
     companion object {
         private const val FINGERPRINT_CHUNK_BYTES = 1024 * 1024 // 1 MiB
         private const val STREAM_BUFFER_SIZE = 64 * 1024 // 64 KiB
+        private const val LOCKOUT_DURATION_MS = 30_000L // 锁定 30 秒
+        private const val LOCKOUT_THRESHOLD = 5
+        private const val ROTATE_THRESHOLD = 10
 
-        private val AUDIO_EXTENSIONS = setOf(
+        val AUDIO_EXTENSIONS = setOf(
             "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus",
             "wma", "alac", "ape", "aiff", "aif", "dsf", "dff",
             "wv", "mka", "m4b", "mp4", "webm"
+        )
+
+        val SIDECAR_EXTENSIONS = setOf(
+            "lrc", "jpg", "jpeg", "png", "webp", "cue", "m3u", "m3u8"
         )
     }
 
@@ -92,7 +110,8 @@ class MusicSyncServer(
 
     private fun routeAuthorizedApi(session: IHTTPSession, method: Method, uri: String): Response {
         return when {
-            method == Method.GET && uri == "/api/list" -> handleList()
+            method == Method.GET && uri == "/api/status" -> handleStatus()
+            method == Method.GET && uri == "/api/list" -> handleList(session)
             method == Method.GET && uri == "/api/file" -> handleFileDownload(session)
             method == Method.POST && uri == "/api/fingerprint" -> handleFingerprint(session)
             method == Method.POST && uri == "/api/op" -> handleOp(session)
@@ -103,7 +122,12 @@ class MusicSyncServer(
 
     private fun serveIndexHtml(): Response {
         val bytes = assets.open("index.html").use { it.readBytes() }
-        val resp = newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", bytes.inputStream(), bytes.size.toLong())
+        val resp = newFixedLengthResponse(
+            Response.Status.OK,
+            "text/html; charset=utf-8",
+            bytes.inputStream(),
+            bytes.size.toLong()
+        )
         resp.addHeader("Cache-Control", "no-store")
         return resp
     }
@@ -111,10 +135,56 @@ class MusicSyncServer(
     private fun handleUnlock(session: IHTTPSession): Response {
         val body = readJsonBody(session)
         val code = body?.optString("code", "")?.trim() ?: ""
-        if (code != pairingCode) {
-            logger("配对码验证失败（收到: $code）")
-            return jsonResponse(Response.Status.FORBIDDEN, JSONObject().put("error", "配对码错误"))
+        val now = System.currentTimeMillis()
+
+        synchronized(authLock) {
+            if (now < lockoutUntilMs) {
+                val remainSec = ((lockoutUntilMs - now + 999) / 1000).coerceAtLeast(1)
+                return jsonResponse(
+                    Response.Status.TOO_MANY_REQUESTS,
+                    JSONObject().put("error", "尝试次数过多，请 ${remainSec} 秒后重试")
+                )
+            }
+
+            val expectedBytes = activePairingCode.toByteArray(StandardCharsets.UTF_8)
+            val inputBytes = code.toByteArray(StandardCharsets.UTF_8)
+            val matched = MessageDigest.isEqual(expectedBytes, inputBytes)
+
+            if (!matched) {
+                consecutiveFailures++
+                if (consecutiveFailures >= ROTATE_THRESHOLD) {
+                    val newCode = "%06d".format(random.nextInt(1_000_000))
+                    activePairingCode = newCode
+                    consecutiveFailures = 0
+                    lockoutUntilMs = now + LOCKOUT_DURATION_MS
+                    logger("配对码连续输错达上限，已锁定 30 秒并自动更换新配对码: $newCode")
+                    onPairingCodeRotated(newCode)
+                    return jsonResponse(
+                        Response.Status.TOO_MANY_REQUESTS,
+                        JSONObject().put("error", "连续错误过多，手机端已自动刷新配对码，请 30 秒后查看手机重试")
+                    )
+                }
+                if (consecutiveFailures >= LOCKOUT_THRESHOLD) {
+                    lockoutUntilMs = now + LOCKOUT_DURATION_MS
+                    logger("配对码连续输错 $consecutiveFailures 次，已锁定 30 秒")
+                    return jsonResponse(
+                        Response.Status.TOO_MANY_REQUESTS,
+                        JSONObject().put("error", "配对码连续错误 $consecutiveFailures 次，请 30 秒后重试")
+                    )
+                }
+                val left = LOCKOUT_THRESHOLD - consecutiveFailures
+                logger("配对码验证失败（剩余尝试次数: $left）")
+                return jsonResponse(
+                    Response.Status.FORBIDDEN,
+                    JSONObject().put("error", "配对码错误（再错 $left 次将锁定 30 秒）")
+                )
+            }
+
+            // 配对成功，清零失败计数
+            consecutiveFailures = 0
+            lockoutUntilMs = 0L
         }
+
         val token = generateToken()
         validTokens.add(token)
         logger("网页端配对成功，已下发会话 Token")
@@ -123,10 +193,22 @@ class MusicSyncServer(
             JSONObject()
                 .put("token", token)
                 .put("allowReverseSync", allowReverseSyncProvider())
+                .put("audioExtensions", JSONArray(AUDIO_EXTENSIONS.sorted()))
+                .put("sidecarExtensions", JSONArray(SIDECAR_EXTENSIONS.sorted()))
         )
     }
 
-    private fun handleList(): Response {
+    private fun handleStatus(): Response {
+        return jsonResponse(
+            Response.Status.OK,
+            JSONObject()
+                .put("allowReverseSync", allowReverseSyncProvider())
+                .put("audioExtensions", JSONArray(AUDIO_EXTENSIONS.sorted()))
+                .put("sidecarExtensions", JSONArray(SIDECAR_EXTENSIONS.sorted()))
+        )
+    }
+
+    private fun handleList(session: IHTTPSession): Response {
         val rootDir = rootDirProvider()
         if (!rootDir.exists() || !rootDir.isDirectory || !rootDir.canRead()) {
             val msg = "音乐目录不可用或无读取权限: ${rootDir.absolutePath}"
@@ -134,10 +216,19 @@ class MusicSyncServer(
             return jsonResponse(Response.Status.INTERNAL_ERROR, JSONObject().put("error", msg))
         }
 
+        val includeSidecar = queryParam(session, "includeSidecar") == "1"
+        val allowedExts = if (includeSidecar) {
+            AUDIO_EXTENSIONS + SIDECAR_EXTENSIONS
+        } else {
+            AUDIO_EXTENSIONS
+        }
+
         val items = runBlocking(Dispatchers.IO) {
             val result = mutableListOf<JSONObject>()
             val rootCanonical = rootDir.canonicalPath
-            scanDirectory(rootDir, rootCanonical, result)
+            val visitedDirs = HashSet<String>()
+            visitedDirs.add(rootCanonical)
+            scanDirectory(rootDir, rootCanonical, allowedExts, visitedDirs, result)
             result
         }
 
@@ -145,11 +236,19 @@ class MusicSyncServer(
         for (item in items) {
             arr.put(item)
         }
-        logger("扫描完成，共发现 ${items.size} 个音频文件")
-        return jsonArrayResponse(Response.Status.OK, arr)
+        logger("扫描完成（${if (includeSidecar) "含歌词封面" else "仅音频"}），共发现 ${items.size} 个文件")
+        val resp = jsonArrayResponse(Response.Status.OK, arr)
+        resp.addHeader("X-Allow-Reverse-Sync", allowReverseSyncProvider().toString())
+        return resp
     }
 
-    private fun scanDirectory(dir: File, rootCanonical: String, out: MutableList<JSONObject>) {
+    private fun scanDirectory(
+        dir: File,
+        rootCanonical: String,
+        allowedExts: Set<String>,
+        visitedDirs: MutableSet<String>,
+        out: MutableList<JSONObject>
+    ) {
         val children = dir.listFiles() ?: return
         for (child in children) {
             val name = child.name
@@ -157,30 +256,39 @@ class MusicSyncServer(
             if (name.startsWith(".") || name.equals(".nomedia", ignoreCase = true)) {
                 continue
             }
+            val canonical = try {
+                child.canonicalPath
+            } catch (_: Exception) {
+                continue
+            }
+            // 仅允许位于根目录内的真实路径（阻止软链接跳出根目录）
+            if (!canonical.startsWith(rootCanonical + File.separator)) {
+                continue
+            }
             if (child.isDirectory) {
-                scanDirectory(child, rootCanonical, out)
+                // 防止循环符号链接导致无限递归
+                if (visitedDirs.add(canonical)) {
+                    scanDirectory(child, rootCanonical, allowedExts, visitedDirs, out)
+                }
             } else if (child.isFile) {
                 val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                if (ext in AUDIO_EXTENSIONS) {
-                    val canonical = child.canonicalPath
-                    if (canonical.startsWith(rootCanonical + File.separator)) {
-                        val relPath = canonical
-                            .removePrefix(rootCanonical + File.separator)
-                            .replace(File.separatorChar, '/')
-                        out.add(
-                            JSONObject()
-                                .put("relPath", relPath)
-                                .put("size", child.length())
-                                .put("mtime", child.lastModified())
-                        )
-                    }
+                if (ext in allowedExts) {
+                    val relPath = canonical
+                        .removePrefix(rootCanonical + File.separator)
+                        .replace(File.separatorChar, '/')
+                    out.add(
+                        JSONObject()
+                            .put("relPath", relPath)
+                            .put("size", child.length())
+                            .put("mtime", child.lastModified())
+                    )
                 }
             }
         }
     }
 
     private fun handleFileDownload(session: IHTTPSession): Response {
-        val rel = session.parms["rel"]
+        val rel = queryParam(session, "rel")
         val rootDir = rootDirProvider()
         val file = PathSecurity.resolveSafeRelativeFile(rootDir, rel)
             ?: return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "非法相对路径"))
@@ -252,10 +360,13 @@ class MusicSyncServer(
 
         val fingerprints = runBlocking(Dispatchers.IO) {
             val map = JSONObject()
+            // 复用单个 1MiB 缓冲区与 MessageDigest，避免批量校验产生大量临时内存分配
+            val reusableBuf = ByteArray(FINGERPRINT_CHUNK_BYTES)
+            val sha256 = MessageDigest.getInstance("SHA-256")
             for (rel in relList) {
                 val file = PathSecurity.resolveSafeRelativeFile(rootDir, rel) ?: continue
                 if (file.exists() && file.isFile && file.canRead()) {
-                    map.put(rel, computeFileFingerprint(file))
+                    map.put(rel, computeFileFingerprint(file, reusableBuf, sha256))
                 }
             }
             map
@@ -313,14 +424,15 @@ class MusicSyncServer(
                 JSONObject().put("error", "手机端未开启反向覆盖功能")
             )
         }
-        val rel = session.parms["rel"]
+        val rel = queryParam(session, "rel")
         val rootDir = rootDirProvider()
         val targetFile = PathSecurity.resolveSafeRelativeFile(rootDir, rel)
             ?: return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "非法相对路径"))
 
         val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength < 0) {
-            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "缺少 Content-Length"))
+        val isChunked = session.headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        if (contentLength < 0 && !isChunked) {
+            return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "缺少 Content-Length 或 chunked 编码"))
         }
 
         val parentDir = targetFile.parentFile
@@ -331,18 +443,14 @@ class MusicSyncServer(
         val tempFile = File(parentDir, ".tmp_upload_${System.nanoTime()}")
         try {
             val input = session.inputStream
-            val buffer = ByteArray(STREAM_BUFFER_SIZE)
-            var remaining = contentLength
-            FileOutputStream(tempFile).use { fos ->
-                while (remaining > 0) {
-                    val toRead = min(buffer.size.toLong(), remaining).toInt()
-                    val read = input.read(buffer, 0, toRead)
-                    if (read <= 0) break
-                    fos.write(buffer, 0, read)
-                    remaining -= read
+            val writtenBytes = FileOutputStream(tempFile).use { fos ->
+                if (isChunked) {
+                    copyChunkedBody(input, fos)
+                } else {
+                    copyFixedLengthBody(input, fos, contentLength)
                 }
             }
-            if (remaining != 0L) {
+            if (!isChunked && writtenBytes != contentLength) {
                 tempFile.delete()
                 return jsonResponse(Response.Status.BAD_REQUEST, JSONObject().put("error", "上传数据不完整"))
             }
@@ -354,8 +462,8 @@ class MusicSyncServer(
                 tempFile.delete()
                 return jsonResponse(Response.Status.INTERNAL_ERROR, JSONObject().put("error", "文件落盘失败"))
             }
-            logger("已接收电脑覆盖文件: $rel ($contentLength B)")
-            return jsonResponse(Response.Status.OK, JSONObject().put("ok", true))
+            logger("已接收电脑覆盖文件: $rel ($writtenBytes B)")
+            return jsonResponse(Response.Status.OK, JSONObject().put("ok", true).put("bytes", writtenBytes))
         } catch (e: Exception) {
             tempFile.delete()
             logger("接收上传失败 [$rel]: ${e.message}")
@@ -363,41 +471,113 @@ class MusicSyncServer(
         }
     }
 
+    private fun copyFixedLengthBody(input: InputStream, output: OutputStream, length: Long): Long {
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        var remaining = length
+        var total = 0L
+        while (remaining > 0) {
+            val toRead = min(buffer.size.toLong(), remaining).toInt()
+            val read = input.read(buffer, 0, toRead)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+            remaining -= read
+            total += read
+        }
+        return total
+    }
+
     /**
-     * 计算文件快速指纹：size + 前 1MiB SHA-256 + 后 1MiB SHA-256
+     * 流式解析 HTTP/1.1 Transfer-Encoding: chunked 请求体，保持 O(1) 内存。
      */
-    private fun computeFileFingerprint(file: File): String {
+    private fun copyChunkedBody(input: InputStream, output: OutputStream): Long {
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        var total = 0L
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: throw IOException("Chunked 流意外结束")
+            val chunkSize = sizeLine.substringBefore(';').trim().toLongOrNull(16)
+                ?: throw IOException("无效 chunk 长度: $sizeLine")
+            if (chunkSize == 0L) {
+                // 跳过可选 trailer 直至空行
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            var remaining = chunkSize
+            while (remaining > 0) {
+                val toRead = min(buffer.size.toLong(), remaining).toInt()
+                val read = input.read(buffer, 0, toRead)
+                if (read <= 0) throw IOException("Chunk 数据截断")
+                output.write(buffer, 0, read)
+                remaining -= read
+                total += read
+            }
+            // 读取每个 chunk 结尾的 CRLF
+            readAsciiLine(input)
+        }
+        return total
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val baos = ByteArrayOutputStream(32)
+        var b = input.read()
+        if (b == -1) return null
+        while (b != -1) {
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+            b = input.read()
+        }
+        return baos.toString("US-ASCII")
+    }
+
+    /**
+     * 计算文件快速指纹：size + 前 1MiB SHA-256 + 后 1MiB SHA-256（复用外部缓冲区）
+     */
+    private fun computeFileFingerprint(
+        file: File,
+        buf: ByteArray,
+        sha256: MessageDigest
+    ): String {
         val size = file.length()
         val headLen = min(size, FINGERPRINT_CHUNK_BYTES.toLong()).toInt()
         val tailOffset = if (size > FINGERPRINT_CHUNK_BYTES) size - FINGERPRINT_CHUNK_BYTES else 0L
         val tailLen = (size - tailOffset).toInt()
 
         RandomAccessFile(file, "r").use { raf ->
-            val headBuf = ByteArray(headLen)
             raf.seek(0)
-            raf.readFully(headBuf)
-            val headHash = sha256Hex(headBuf)
+            raf.readFully(buf, 0, headLen)
+            val headHash = sha256Hex(sha256, buf, headLen)
 
             val tailHash = if (tailOffset == 0L) {
                 headHash
             } else {
-                val tailBuf = ByteArray(tailLen)
                 raf.seek(tailOffset)
-                raf.readFully(tailBuf)
-                sha256Hex(tailBuf)
+                raf.readFully(buf, 0, tailLen)
+                sha256Hex(sha256, buf, tailLen)
             }
             return "$size-$headHash-$tailHash"
         }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
+    private fun sha256Hex(md: MessageDigest, bytes: ByteArray, len: Int): String {
+        md.reset()
+        md.update(bytes, 0, len)
+        val digest = md.digest()
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append("%02x".format(b))
+        }
+        return sb.toString()
+    }
+
+    private fun queryParam(session: IHTTPSession, key: String): String? {
+        return session.parameters[key]?.firstOrNull()
     }
 
     private fun isAuthorized(session: IHTTPSession): Boolean {
         val headerToken = session.headers["x-token"]
-        val queryToken = session.parms["token"]
+        val queryToken = queryParam(session, "token")
         val token = headerToken ?: queryToken ?: return false
         return validTokens.contains(token)
     }
@@ -428,6 +608,10 @@ class MusicSyncServer(
             "aac" -> "audio/aac"
             "ogg", "opus" -> "audio/ogg"
             "webm" -> "audio/webm"
+            "lrc", "cue", "m3u", "m3u8" -> "text/plain; charset=utf-8"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
             else -> "application/octet-stream"
         }
     }
